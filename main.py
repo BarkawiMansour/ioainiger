@@ -7,14 +7,13 @@ from backend.utils import delete_candidate
 app = FastAPI()
 
 # Autoriser uniquement ton domaine WordPress
-origins = [
-    "https://ioai.indabaxniger.com",
-    "https://www.ioai.indabaxniger.com"
-]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=[
+    "https://ioai.indabaxniger.com",
+    "https://www.ioai.indabaxniger.com"
+],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
