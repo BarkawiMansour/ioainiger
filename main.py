@@ -104,6 +104,11 @@ def import_tokens(tokens: list[dict]):
         supabase.table("tokens").upsert(rows[i:i+500], on_conflict="id").execute()
     return {"success": True, "count": len(rows)}
 
+@app.delete("/tokens")
+def delete_all_tokens():
+    supabase.table("tokens").delete().neq("id", -1).execute()
+    return {"success": True}
+
 
 
 
