@@ -94,7 +94,15 @@ def get_all_tokens():
         start += batch_size
 
     return all_tokens
-
+    
+# ⬇️ Get_all_tokens
+@app.post("/tokens/import")
+def import_tokens(tokens: list[dict]):
+    rows = [{"id": t["id"], "token": t["token"], "used": False}
+            for t in tokens if t.get("id") and t.get("token")]
+    for i in range(0, len(rows), 500):
+        supabase.table("tokens").upsert(rows[i:i+500], on_conflict="id").execute()
+    return {"success": True, "count": len(rows)}
 
 
 
