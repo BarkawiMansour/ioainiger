@@ -1,18 +1,21 @@
-from backend.database import supabase
 from datetime import datetime
+from backend.database import supabase
 
 
 def get_and_lock_token():
-    """
-    Récupère UN token libre et le marque utilisé immédiatement
-    (sécurisé multi-utilisateurs)
-    """
+    """Récupère UN token libre et le marque utilisé (atomique côté SQL)."""
     res = supabase.rpc("get_and_lock_token").execute()
-
-    if not res.data or len(res.data) == 0:
+    if not res.data:
         return None
+    return res.data[0]  # {id, token}
 
-    return res.data[0]   # {id, token}
+
+def release_token(token_id: int):
+    """Remet un token en 'disponible' si l'inscription a échoué."""
+    try:
+        supabase.table("tokens").update({"used": False}).eq("id", token_id).execute()
+    except Exception as e:
+        print(f"[ALERTE] Token {token_id} non libéré : {e}")
 
 
 def create_candidate(data: dict):
@@ -21,8 +24,6 @@ def create_candidate(data: dict):
     return res.data
 
 
-
 def delete_candidate(candidate_id: int):
     res = supabase.table("candidates").delete().eq("id", candidate_id).execute()
     return bool(res.data)
-
