@@ -4,6 +4,10 @@ import hmac
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 
+import time
+from collections import defaultdict
+from fastapi import Request
+
 import jwt  # pip install PyJWT
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -198,3 +202,52 @@ def import_tokens(tokens: list[TokenIn]):
 def delete_all_tokens():
     supabase.table("tokens").delete().neq("id", -1).execute()
     return {"success": True}
+
+# Token perdu
+_attempts = defaultdict(list)  # ip -> timestamps
+MAX_ATTEMPTS, WINDOW = 5, 15 * 60  # 5 essais / 15 min
+
+
+def _check_rate_limit(request: Request):
+    fwd = request.headers.get("x-forwarded-for", "")
+    ip = fwd.split(",")[0].strip() if fwd else request.client.host
+    now = time.time()
+    _attempts[ip] = [t for t in _attempts[ip] if now - t < WINDOW]
+    if len(_attempts[ip]) >= MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Trop de tentatives. Réessayez dans 15 minutes.")
+    _attempts[ip].append(now)
+
+
+class RecoverIn(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    phone: str
+    last_name: str = Field(min_length=1, max_length=80)
+    birthdate: date
+
+
+@app.post("/candidate/recover")
+def recover_token(body: RecoverIn, request: Request):
+    _check_rate_limit(request)
+
+    phone = re.sub(r"[\s.\-()]", "", body.phone)
+    res = (
+        supabase.table("candidates")
+        .select("token, first_name, last_name, category, birthdate")
+        .eq("phone", phone).limit(1).execute()
+    )
+    c = res.data[0] if res.data else None
+
+    # Même message si téléphone inconnu ou infos incorrectes (pas d'énumération)
+    if (
+        not c
+        or str(c["birthdate"])[:10] != body.birthdate.isoformat()
+        or c["last_name"].strip().lower() != body.last_name.lower()
+    ):
+        raise HTTPException(status_code=404, detail="Informations incorrectes ou candidature introuvable.")
+
+    return {
+        "token": c["token"],
+        "first_name": c["first_name"],
+        "last_name": c["last_name"],
+        "category": c["category"],
+    }
