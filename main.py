@@ -1,116 +1,200 @@
-from fastapi import FastAPI, HTTPException
+import os
+import re
+import hmac
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal, Optional
+
+import jwt  # pip install PyJWT
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from backend.utils import get_and_lock_token, create_candidate
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
 from backend.database import supabase
-from backend.utils import delete_candidate
+from backend.utils import (
+    get_and_lock_token, release_token, create_candidate, delete_candidate,
+)
+
+# --- Config (variables d'environnement Render) ---
+ADMIN_USERNAME = os.environ["ADMIN_USERNAME"]
+ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
+JWT_SECRET = os.environ["JWT_SECRET"]  # longue chaîne aléatoire
+JWT_HOURS = 8
+REF_DATE = date(2027, 8, 1)
 
 app = FastAPI()
-
-# Autoriser uniquement ton domaine WordPress
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-    "https://ioai.indabaxniger.com",
-    "https://www.ioai.indabaxniger.com"
-],
+        "https://ioai.indabaxniger.com",
+        "https://www.ioai.indabaxniger.com",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.options("/{path:path}")
-def preflight_handler(path: str):
-    return {}
+# --- Auth JWT ---
+bearer = HTTPBearer(auto_error=False)
 
 
+def require_admin(cred: Optional[HTTPAuthorizationCredentials] = Depends(bearer)):
+    if not cred:
+        raise HTTPException(status_code=401, detail="Non authentifié")
+    try:
+        payload = jwt.decode(cred.credentials, JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Session expirée ou invalide")
+    return payload
 
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/admin/login")
+def admin_login(body: LoginIn):
+    ok_user = hmac.compare_digest(body.username.encode(), ADMIN_USERNAME.encode())
+    ok_pass = hmac.compare_digest(body.password.encode(), ADMIN_PASSWORD.encode())
+    if not (ok_user and ok_pass):
+        raise HTTPException(status_code=401, detail="Identifiants incorrects")
+    token = jwt.encode(
+        {"sub": "admin", "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_HOURS)},
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+    return {"success": True, "token": token}
+
+
+# --- Validation inscription ---
+def age_at_ref(b: date) -> int:
+    return REF_DATE.year - b.year - ((REF_DATE.month, REF_DATE.day) < (b.month, b.day))
+
+
+class CandidateCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+    first_name: str = Field(min_length=1, max_length=80)
+    last_name: str = Field(min_length=1, max_length=80)
+    sexe: Literal["Masculin", "Féminin", "Autre"]
+    birthdate: date
+    phone: str
+    email: str = ""
+    city: str = Field(min_length=1, max_length=80)
+    school: str = Field(min_length=1, max_length=150)
+    address: str = Field(default="", max_length=300)
+    category: str
+    level: Literal["Collège", "Lycée", "Université", "Autre"]
+
+    @field_validator("phone")
+    @classmethod
+    def check_phone(cls, v):
+        v = re.sub(r"[\s.\-()]", "", v)
+        if not re.fullmatch(r"\+?\d{8,15}", v):
+            raise ValueError("Numéro de téléphone invalide")
+        return v
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v):
+        if v and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v):
+            raise ValueError("Email invalide")
+        return v
+
+    @model_validator(mode="after")
+    def check_age_category(self):
+        age = age_at_ref(self.birthdate)
+        if not 5 <= age <= 100:
+            raise ValueError("Date de naissance invalide")
+        if "Internationale" in self.category:
+            if age >= 20:
+                raise ValueError(
+                    "Catégorie Internationale réservée aux moins de 20 ans au 1er août 2027"
+                )
+            self.category = "Internationale"
+        elif "Nationale" in self.category:
+            self.category = "Nationale"
+        else:
+            raise ValueError("Catégorie invalide")
+        return self
+
+
+# --- Route publique ---
 @app.post("/candidate")
-def register_candidate(candidate: dict):
+def register_candidate(c: CandidateCreate):
+    data = c.model_dump(mode="json")
 
-
-        # Vérifier si le téléphone existe déjà
-    exists = supabase.table("candidates") \
-        .select("id") \
-        .eq("phone", candidate.get("phone")) \
-        .limit(1) \
-        .execute()
-
+    exists = (
+        supabase.table("candidates").select("id")
+        .eq("phone", data["phone"]).limit(1).execute()
+    )
     if exists.data:
         raise HTTPException(
             status_code=400,
-            detail="Vous êtes déjà inscrit. Candidature non retenue."
+            detail="Vous êtes déjà inscrit. Candidature non retenue.",
         )
-        
-
 
     token = get_and_lock_token()
     if not token:
         raise HTTPException(status_code=400, detail="Aucun token disponible")
 
-    candidate["token"] = token["token"]
-    candidate["id"] = token["id"]
+    data["token"] = token["token"]
+    data["id"] = token["id"]
 
-    create_candidate(candidate)
+    try:
+        create_candidate(data)
+    except Exception as e:
+        release_token(token["id"])  # le token n'est pas perdu
+        msg = str(e).lower()
+        if "duplicate" in msg or "23505" in msg:
+            raise HTTPException(status_code=400, detail="Vous êtes déjà inscrit.")
+        raise HTTPException(status_code=500, detail="Erreur lors de l'enregistrement")
 
-    return candidate
+    return data
 
-# --- Route pour candidats ---
 
-@app.get("/candidates")
+# --- Routes admin (JWT) ---
+@app.get("/candidates", dependencies=[Depends(require_admin)])
 def get_candidates():
     res = supabase.table("candidates").select("*").order("id").execute()
     return res.data
 
 
-
-# --- Route pour supprimer une candidature ---
-
-@app.delete("/candidate/{candidate_id}")
+@app.delete("/candidate/{candidate_id}", dependencies=[Depends(require_admin)])
 def remove_candidate(candidate_id: int):
-    success = delete_candidate(candidate_id)
-    if not success:
+    if not delete_candidate(candidate_id):
         raise HTTPException(status_code=404, detail="Candidat introuvable")
-
     return {"success": True}
 
 
-
-# --- Route pour tous les tokens ---
-# --- Route pour tous les tokens ---
-@app.get("/tokens")
+@app.get("/tokens", dependencies=[Depends(require_admin)])
 def get_all_tokens():
-    all_tokens = []
-    start = 0
-    batch_size = 1000
-
+    all_tokens, start, batch = [], 0, 1000
     while True:
-        # Récupère un lot de tokens
-        res = supabase.table("tokens").select("*").range(start, start + batch_size - 1).execute()
-        batch = res.data
-        if not batch:
-            break  # stop quand il n'y a plus de données
-        all_tokens.extend(batch)
-        start += batch_size
-
+        res = supabase.table("tokens").select("*").range(start, start + batch - 1).execute()
+        if not res.data:
+            break
+        all_tokens.extend(res.data)
+        start += batch
     return all_tokens
-    
-# ⬇️ Get_all_tokens
-@app.post("/tokens/import")
-def import_tokens(tokens: list[dict]):
-    rows = [{"id": t["id"], "token": t["token"], "used": False}
-            for t in tokens if t.get("id") and t.get("token")]
+
+
+class TokenIn(BaseModel):
+    id: int
+    token: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/tokens/import", dependencies=[Depends(require_admin)])
+def import_tokens(tokens: list[TokenIn]):
+    rows = [{"id": t.id, "token": t.token, "used": False} for t in tokens]
     for i in range(0, len(rows), 500):
-        supabase.table("tokens").upsert(rows[i:i+500], on_conflict="id").execute()
+        supabase.table("tokens").upsert(rows[i:i + 500], on_conflict="id").execute()
     return {"success": True, "count": len(rows)}
 
-@app.delete("/tokens")
+
+@app.delete("/tokens", dependencies=[Depends(require_admin)])
 def delete_all_tokens():
     supabase.table("tokens").delete().neq("id", -1).execute()
     return {"success": True}
-
-
-
-
-
-
